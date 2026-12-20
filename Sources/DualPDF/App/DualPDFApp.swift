@@ -44,7 +44,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     func applicationDidFinishLaunching(_ notification: Notification) {
         LastSession.begin()
         Log.info("app", "DualPDF \(AppInfo.version) (\(AppInfo.build)), macOS \(ProcessInfo.processInfo.operatingSystemVersionString)")
-        MainActor.assumeIsolated { HangWatch.start() }
+        MainActor.assumeIsolated {
+            HangWatch.start()
+            TitleBarClicks.start()
+        }
         NSApp.activate(ignoringOtherApps: true)
         Task { @MainActor in
             LocalModelServer.shared.cleanUpStale()
