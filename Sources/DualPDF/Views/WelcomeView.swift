@@ -3,15 +3,17 @@ import SwiftUI
 
 /// The window without a document: what was read last, and the shelf.
 struct WelcomeView: View {
-    @ObservedObject private var recents = Recents.shared
+    private let recents = Recents.shared
     @ViewState private var dropTargeted = false
     @Environment(\.readingTheme) private var theme
 
     var body: some View {
         Group {
             if let first = recents.urls.first {
-                ScrollView {
+                GeometryReader { geo in ScrollView {
                     VStack(alignment: .leading, spacing: 0) {
+                        // a short list sits a little above the middle, not at the edge
+                        Spacer(minLength: 30)
                         header.padding(.bottom, 26)
                         ContinueCard(url: first, record: recents.record(first))
                         if recents.urls.count > 1 {
@@ -28,13 +30,13 @@ struct WelcomeView: View {
                                 }
                             }
                         }
+                        Spacer(minLength: 24)
+                        Spacer(minLength: 24)
                     }
                     .padding(.horizontal, 52)
-                    .padding(.top, 30)
-                    .padding(.bottom, 48)
-                    .frame(maxWidth: 1120)
+                    .frame(maxWidth: 1120, minHeight: geo.size.height)
                     .frame(maxWidth: .infinity)
-                }
+                } }
             } else {
                 empty
             }
@@ -114,6 +116,20 @@ struct DocumentName {
 
 private extension ReadingRecord {
     var placeText: String { pages > 0 ? "第 \(page + 1) 页，共 \(pages) 页" : "" }
+
+    /// "刚刚", "20 分钟前", "昨天", "12 月 3 日"
+    var openedText: String {
+        let passed = Date().timeIntervalSince(opened), calendar = Calendar.current
+        if passed < 60 { return "刚刚" }
+        if passed < 3600 { return "\(Int(passed / 60)) 分钟前" }
+        if calendar.isDateInToday(opened) { return "\(Int(passed / 3600)) 小时前" }
+        let days = calendar.dateComponents([.day], from: calendar.startOfDay(for: opened), to: calendar.startOfDay(for: Date())).day ?? 0
+        if days <= 1 { return "昨天" }
+        if days < 7 { return "\(days) 天前" }
+        let d = calendar.dateComponents([.year, .month, .day], from: opened)
+        let day = "\(d.month ?? 1) 月 \(d.day ?? 1) 日"
+        return calendar.isDate(opened, equalTo: Date(), toGranularity: .year) ? day : "\(d.year ?? 0) 年 " + day
+    }
 }
 
 /// A first page as a paper on the desk.
@@ -168,7 +184,7 @@ private struct ContinueCard: View {
                         .multilineTextAlignment(.leading)
                         .padding(.top, 7)
                     Text([name.year, record?.translated.map { "已译成\(Languages.name($0))" },
-                          record.map { $0.opened.formatted(.relative(presentation: .named)).replacingOccurrences(of: " ", with: "") }]
+                          record.map(\.openedText)]
                         .compactMap { $0 }.joined(separator: " · "))
                         .font(.system(size: 12.5)).foregroundStyle(.secondary)
                         .padding(.top, 8)

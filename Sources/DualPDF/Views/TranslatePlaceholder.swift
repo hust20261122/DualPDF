@@ -5,7 +5,7 @@ import SwiftUI
 /// the page, with a card to start, follow or retry the translation. The lines
 /// of the sheet fill in as the translation goes on.
 struct TranslatePlaceholder: View {
-    @ObservedObject var doc: ReaderDocument
+    let doc: ReaderDocument
     @Environment(\.readingTheme) private var theme
     @ObservedObject private var engine = EngineManager.shared
 
@@ -94,7 +94,7 @@ private struct BlankSheet: View {
 }
 
 private struct TranslationStartCard: View {
-    @ObservedObject var doc: ReaderDocument
+    let doc: ReaderDocument
     @ObservedObject private var engine = EngineManager.shared
     @ObservedObject private var models = LocalModelManager.shared
     @AppStorage(SettingsKey.targetLang) private var targetLang = "zh-Hans"
@@ -142,7 +142,7 @@ private struct TranslationStartCard: View {
 }
 
 private struct TranslationProgressCard: View {
-    @ObservedObject var doc: ReaderDocument
+    let doc: ReaderDocument
     let stage: String
     let fraction: Double?
     @Environment(\.readingTheme) private var theme
@@ -200,7 +200,7 @@ private struct TranslationProgressCard: View {
 }
 
 private struct TranslationFailedCard: View {
-    @ObservedObject var doc: ReaderDocument
+    let doc: ReaderDocument
     let message: String
     @ObservedObject private var engine = EngineManager.shared
     @Environment(\.openSettings) private var openSettings

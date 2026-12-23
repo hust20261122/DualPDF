@@ -64,6 +64,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     func applicationWillTerminate(_ notification: Notification) {
         MainActor.assumeIsolated {
+            ReaderDocument.open.forEach { $0.notePlace() }
             Recents.shared.save()
             LocalModelServer.shared.shutDown()
         }
@@ -178,6 +179,8 @@ struct RootView: View {
     @Binding var url: URL?
     @Environment(\.openWindow) private var openWindow
     @ViewState private var doc: ReaderDocument?
+    @ViewState private var opening: URL?
+    @ViewState private var gone = false
     @ViewState private var error: String?
     @ViewState private var windowID = UUID()
     @ViewState private var box = WindowBox()
@@ -197,7 +200,7 @@ struct RootView: View {
                     Button("打开其他文件…") { url = nil; self.error = nil; OpenCenter.shared.presentOpenPanel() }
                 }
             } else if url != nil {
-                ProgressView()
+                OpeningView()
             } else {
                 WelcomeView()
             }
@@ -221,13 +224,14 @@ struct RootView: View {
         }
         .onChange(of: url) { load() }
         .onDisappear {
+            gone = true
             OpenCenter.shared.unregisterEmptyWindow(windowID)
             OpenCenter.shared.releaseDocuments(of: windowID)
         }
     }
 
     private func load() {
-        guard let url, doc?.url != url else { return }
+        guard let url, doc?.url != url, opening != url else { return }
         OpenCenter.shared.unregisterEmptyWindow(windowID)
         guard OpenCenter.shared.claimDocument(url, windowID: windowID, box: box) else {
             // already open in another window (e.g. restored window + Finder open): use that one
@@ -235,12 +239,37 @@ struct RootView: View {
             box.close()
             return
         }
-        do {
-            doc = try ReaderDocument(url: url)
-            error = nil
-        } catch {
-            self.error = error.localizedDescription
+        opening = url
+        Task {
+            do {
+                let opened = try await ReaderDocument.open(url)
+                // the window closed or went on to another file meanwhile
+                guard opening == url, !gone else { return opened.close() }
+                doc = opened
+                error = nil
+            } catch {
+                guard opening == url else { return }
+                self.error = error.localizedDescription
+            }
+            opening = nil
         }
+    }
+}
+
+/// The empty desk while a file is read. Usually that takes a tenth of a second:
+/// a spinner would only flicker, so it comes later.
+private struct OpeningView: View {
+    @ViewState private var isSlow = false
+    @Environment(\.readingTheme) private var theme
+
+    var body: some View {
+        theme.canvas
+            .ignoresSafeArea()
+            .overlay { if isSlow { ProgressView().controlSize(.small) } }
+            .task {
+                try? await Task.sleep(nanoseconds: 500_000_000)
+                if !Task.isCancelled { isSlow = true }
+            }
     }
 }
 
@@ -280,49 +309,42 @@ struct WindowAccessor: NSViewRepresentable {
 
 // MARK: - Menus
 
+/// The document of the window in front, for the menus.
+private struct ReaderKey: FocusedValueKey {
+    typealias Value = ReaderDocument
+}
+
+extension FocusedValues {
+    var reader: ReaderDocument? {
+        get { self[ReaderKey.self] }
+        set { self[ReaderKey.self] = newValue }
+    }
+}
+
 struct AppCommands: Commands {
-    @FocusedObject private var doc: ReaderDocument?
+    @FocusedValue(\.reader) private var doc
     @Environment(\.openWindow) private var openWindow
     @Environment(\.openSettings) private var openSettings
-    @ObservedObject private var recents = Recents.shared
     @AppStorage(SettingsKey.syncScroll) private var syncScroll = true
     @AppStorage(SettingsKey.linkParagraphs) private var linkParagraphs = true
     @AppStorage(SettingsKey.readingTheme) private var theme = ReadingTheme.paper
     @AppStorage(SettingsKey.autoHideDock) private var autoHideDock = true
 
+    // The groups that depend on the document are views of their own: only what
+    // changed is built again, not the whole menu bar with every page.
     var body: some Commands {
+        // read here and not only in the closures below, which run later: SwiftUI
+        // would not notice that the menus depend on it
+        let doc = doc
         let action = openWindow
         let _ = DispatchQueue.main.async { OpenCenter.shared.setFallbackOpenWindow(action) }
         CommandGroup(replacing: .newItem) {
             Button("打开…") { OpenCenter.shared.presentOpenPanel() }
                 .keyboardShortcut("o")
-            Menu("最近打开") {
-                ForEach(recents.urls, id: \.self) { u in
-                    Button(u.lastPathComponent) { OpenCenter.shared.open(u) }
-                }
-                Divider()
-                Button("清除菜单") { recents.clear() }
-            }
+            RecentMenu()
         }
-        CommandGroup(replacing: .saveItem) {
-            Button("保存批注") { doc?.save() }
-                .keyboardShortcut("s")
-                .disabled(doc == nil)
-            Divider()
-            Button("导出译文 PDF…") { doc?.exportTranslated() }
-                .disabled(doc?.translated == nil)
-            Button("导出双语对照 PDF…") { doc?.exportBilingual(alternate: false) }
-                .disabled(doc?.translated == nil)
-            Button("导出批注为 Markdown…") { doc?.exportAnnotationsMarkdown() }
-                .disabled(doc == nil)
-            Button("导出带批注的原文…") { doc?.saveCopy() }
-                .disabled(doc == nil)
-        }
-        CommandGroup(after: .textEditing) {
-            Button("查找…") { doc?.beginSearch() }
-                .keyboardShortcut("f")
-                .disabled(doc == nil)
-        }
+        CommandGroup(replacing: .saveItem) { FileCommands(doc: doc) }
+        CommandGroup(after: .textEditing) { FindCommands(doc: doc) }
         CommandGroup(after: .toolbar) {
             ForEach(Array(ViewMode.allCases.enumerated()), id: \.element) { i, m in
                 Button(m.title) { doc?.viewMode = m }
@@ -342,27 +364,8 @@ struct AppCommands: Commands {
             Button("适合宽度") { doc?.zoomToFit() }.keyboardShortcut("9")
             Divider()
         }
-        CommandMenu("翻译") {
-            Button("翻译全文") { doc?.translate() }
-                .keyboardShortcut("t", modifiers: [.command, .shift])
-                .disabled(doc == nil || doc?.phase.isRunning == true)
-            Button("只翻译当前页") { doc?.translateCurrentPage() }
-                .keyboardShortcut("t", modifiers: [.command, .option])
-                .disabled(doc == nil || doc?.phase.isRunning == true)
-            Button("重新翻译（忽略缓存）") { doc?.translate(ignoreCache: true) }
-                .disabled(doc == nil || doc?.phase.isRunning == true)
-            Button("停止翻译") { doc?.cancelTranslation() }
-                .keyboardShortcut(".", modifiers: [.command])
-                .disabled(doc?.phase.isRunning != true)
-            Divider()
-            if let doc {
-                DocumentTypePicker(doc: doc)
-            }
-            Divider()
-            Button("翻译所选文字") { doc?.activeView?.translateSelection() }
-                .keyboardShortcut("e", modifiers: [.command, .shift])
-                .disabled(doc == nil)
-        }
+        CommandMenu("前往") { GoCommands(doc: doc) }
+        CommandMenu("翻译") { TranslateCommands(doc: doc) }
         CommandGroup(replacing: .help) {
             Button("快捷键") {
                 UserDefaults.standard.set(SettingsPage.shortcuts.rawValue, forKey: "settingsPage")
@@ -385,5 +388,98 @@ struct AppCommands: Commands {
                 }
             }
         }
+    }
+}
+
+private struct RecentMenu: View {
+    private let recents = Recents.shared
+
+    var body: some View {
+        Menu("最近打开") {
+            ForEach(recents.urls, id: \.self) { u in
+                Button(u.lastPathComponent) { OpenCenter.shared.open(u) }
+            }
+            Divider()
+            Button("清除菜单") { recents.clear() }
+        }
+    }
+}
+
+private struct FileCommands: View {
+    let doc: ReaderDocument?
+
+    var body: some View {
+        Button("保存批注") { doc?.save() }
+            .keyboardShortcut("s")
+            .disabled(doc == nil)
+        Divider()
+        Button("导出译文 PDF…") { doc?.exportTranslated() }
+            .disabled(doc?.translated == nil)
+        Button("导出双语对照 PDF…") { doc?.exportBilingual(alternate: false) }
+            .disabled(doc?.translated == nil)
+        Button("导出批注为 Markdown…") { doc?.exportAnnotationsMarkdown() }
+            .disabled(doc == nil)
+        Button("导出带批注的原文…") { doc?.saveCopy() }
+            .disabled(doc == nil)
+    }
+}
+
+private struct FindCommands: View {
+    let doc: ReaderDocument?
+
+    var body: some View {
+        Button("查找…") { doc?.beginSearch() }
+            .keyboardShortcut("f")
+            .disabled(doc == nil)
+        Button("查找下一个") { doc?.findNext() }
+            .keyboardShortcut("g")
+            .disabled(doc?.searchResults.isEmpty != false)
+        Button("查找上一个") { doc?.findNext(-1) }
+            .keyboardShortcut("g", modifiers: [.command, .shift])
+            .disabled(doc?.searchResults.isEmpty != false)
+    }
+}
+
+private struct GoCommands: View {
+    let doc: ReaderDocument?
+
+    var body: some View {
+        Button("返回") { doc?.goBack() }
+            .keyboardShortcut("[")
+            .disabled(doc?.pastPlaces.isEmpty != false)
+        Button("前进") { doc?.goForward() }
+            .keyboardShortcut("]")
+            .disabled(doc?.nextPlaces.isEmpty != false)
+        Divider()
+        Button("第一页") { doc?.go(toPage: 0) }.disabled(doc == nil)
+        Button("最后一页") { doc.map { $0.go(toPage: $0.pageCount - 1) } }.disabled(doc == nil)
+        Button("跳转到页面…") { doc?.focusPage = true }
+            .keyboardShortcut("g", modifiers: [.command, .option])
+            .disabled(doc == nil)
+    }
+}
+
+private struct TranslateCommands: View {
+    let doc: ReaderDocument?
+
+    var body: some View {
+        let busy = doc?.isTranslating ?? true
+        Button("翻译全文") { doc?.translate() }
+            .keyboardShortcut("t", modifiers: [.command, .shift])
+            .disabled(busy)
+        Button("只翻译当前页") { doc?.translateCurrentPage() }
+            .keyboardShortcut("t", modifiers: [.command, .option])
+            .disabled(busy)
+        Button("重新翻译（忽略缓存）") { doc?.translate(ignoreCache: true) }
+            .disabled(busy)
+        Button("停止翻译") { doc?.cancelTranslation() }
+            .keyboardShortcut(".", modifiers: [.command])
+            .disabled(doc?.isTranslating != true)
+        Divider()
+        if let doc { DocumentTypePicker(doc: doc) }
+        Divider()
+        Button("翻译所选文字") { doc?.activeView?.translateSelection() }
+            .keyboardShortcut("e", modifiers: [.command, .shift])
+            .disabled(doc == nil)
     }
 }

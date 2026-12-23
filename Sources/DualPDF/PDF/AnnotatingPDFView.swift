@@ -14,11 +14,19 @@ protocol AnnotatingPDFViewDelegate: AnyObject {
     var currentColor: AnnotationColor { get }
     func pdfViewAnnotationsDidChange(_ view: AnnotatingPDFView)
     func pdfViewDidBecomeActive(_ view: AnnotatingPDFView)
+    /// The view came into a window or left it.
+    func pdfViewDidMove(_ view: AnnotatingPDFView)
+    /// The view beside this one, if it scrolls and zooms with it.
+    func pdfViewOtherSide(of view: AnnotatingPDFView) -> AnnotatingPDFView?
     func pdfViewRequestsTool(_ tool: AnnotationTool)
     /// The reader highlighted with this color: make it the current one.
     func pdfViewPickedColor(_ color: AnnotationColor)
     func pdfViewCopiedText(_ view: AnnotatingPDFView)
     func pdfViewDidScroll(_ view: AnnotatingPDFView)
+    /// The reader clicked a link that leads to another place in the document.
+    func pdfView(_ view: AnnotatingPDFView, followedLinkFrom place: ReadingPlace)
+    func goBack()
+    func goForward()
     /// The paragraph at a point of a page (origin top left), if it has a counterpart.
     func pdfView(_ view: AnnotatingPDFView, paragraphAt point: CGPoint, page: Int) -> LinkedParagraph?
     func pdfView(_ view: AnnotatingPDFView, pointsAt paragraph: LinkedParagraph?)
@@ -59,6 +67,7 @@ final class AnnotatingPDFView: PDFView, NSPopoverDelegate {
     private var shownLink: LinkedParagraph?
     private var pointedLink: LinkedParagraph?
     private var clipObserver: NSObjectProtocol?
+    private weak var watchedClip: NSClipView?
     private var selectionObserver: NSObjectProtocol?
     /// read by PDFKit's drawing threads
     private nonisolated(unsafe) var pageTheme = ReadingTheme.paper
@@ -71,6 +80,7 @@ final class AnnotatingPDFView: PDFView, NSPopoverDelegate {
         displayDirection = .vertical
         displaysPageBreaks = true
         pageBreakMargins = Theme.pageMargins
+        recognizesText = false
         theme = .current
         backgroundColor = theme.canvasColor
         selectionObserver = NotificationCenter.default.addObserver(forName: .PDFViewSelectionChanged, object: self, queue: .main) { [weak self] _ in
@@ -84,6 +94,63 @@ final class AnnotatingPDFView: PDFView, NSPopoverDelegate {
     deinit {
         if let clipObserver { NotificationCenter.default.removeObserver(clipObserver) }
         if let selectionObserver { NotificationCenter.default.removeObserver(selectionObserver) }
+    }
+
+    /// PDFKit runs image recognition on every page it shows, to find text in
+    /// scans, tables and forms: a second of work and up to 1 GB of memory each
+    /// time. Only scans need it. There is no public switch.
+    var recognizesText = true { didSet { applySwitches() } }
+
+    /// PDFKit draws a small picture of every page of the document, to have
+    /// something to show when the reader scrolls fast. In a book of a thousand
+    /// pages they take 300 MB, so there it has to do without.
+    var keepsPreviews = true { didSet { applySwitches() } }
+
+    // a new document sets them back
+    override var document: PDFDocument? { didSet { applySwitches() } }
+
+    private func applySwitches() {
+        switchPDFKit("setDocumentAnalysisEnabled:", recognizesText)
+        switchPDFKit("setFormDetectionEnabled:", recognizesText)
+        switchPDFKit("enableBackgroundImages:", keepsPreviews)
+    }
+
+    /// Sets something PDFKit has no public name for; nothing happens in a version without it.
+    private func switchPDFKit(_ name: String, _ on: Bool) {
+        let selector = Selector((name))
+        guard responds(to: selector), let method = class_getInstanceMethod(PDFView.self, selector) else { return }
+        typealias Setter = @convention(c) (AnyObject, Selector, Bool) -> Void
+        unsafeBitCast(method_getImplementation(method), to: Setter.self)(self, selector, on)
+    }
+
+    // MARK: - Place
+
+    /// Where to be as soon as the view has a size.
+    var start: ReadingPlace?
+    /// The zoom to begin with, when the page should not fill the width.
+    var startScale: CGFloat?
+
+    /// What is at the top of the view.
+    var place: ReadingPlace? {
+        guard let document, bounds.height > 0 else { return nil }
+        let top = NSPoint(x: bounds.midX, y: isFlipped ? bounds.minY : bounds.maxY)
+        guard let page = page(for: top, nearest: true) else { return nil }
+        let box = page.bounds(for: displayBox)
+        guard box.height > 0, page.rotation % 360 == 0 else { return ReadingPlace(page: document.index(for: page)) }
+        return ReadingPlace(page: document.index(for: page), offset: (box.maxY - convert(top, to: page).y) / box.height)
+    }
+
+    /// Unlike `go(to: PDFDestination)`, comes back to exactly the same line.
+    func go(to place: ReadingPlace) {
+        guard let page = document?.page(at: place.page) else { return }
+        layoutDocumentView()
+        guard page.rotation % 360 == 0, let canvas = documentView, let scroll = canvas.enclosingScrollView else { return go(to: page) }
+        let box = page.bounds(for: displayBox), clip = scroll.contentView
+        let line = canvas.convert(convert(NSPoint(x: box.midX, y: box.maxY - place.offset * box.height), from: page), from: self)
+        var origin = clip.bounds.origin
+        origin.y = canvas.isFlipped ? line.y : line.y - clip.bounds.height
+        clip.scroll(to: clip.constrainBoundsRect(NSRect(origin: origin, size: clip.bounds.size)).origin)
+        scroll.reflectScrolledClipView(clip)
     }
 
     // MARK: - Theme
@@ -128,12 +195,18 @@ final class AnnotatingPDFView: PDFView, NSPopoverDelegate {
         context.restoreGState()
     }
 
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        annotationDelegate?.pdfViewDidMove(self)
+    }
+
     /// The window is gone: gives back the drawn pages.
     func release() {
         closeEditor()
         hideSelectionBar()
         linkView?.isHidden = true
         document = nil
+        keepsPreviews = false
     }
 
     /// PDFKit goes to the top for a moment when the document changes: not a move of the reader.
@@ -185,10 +258,18 @@ final class AnnotatingPDFView: PDFView, NSPopoverDelegate {
         super.layout()
         watchScrolling()
         placeLink()
-        guard let scroll = documentView?.enclosingScrollView, scroll.contentInsets.bottom != Theme.dockClearance else { return }
-        scroll.automaticallyAdjustsContentInsets = false
-        scroll.contentInsets = NSEdgeInsets(top: 0, left: 0, bottom: Theme.dockClearance, right: 0)
-        scroll.scrollerInsets = NSEdgeInsets(top: 0, left: 0, bottom: -Theme.dockClearance, right: 0)
+        if let scroll = documentView?.enclosingScrollView, scroll.contentInsets.bottom != Theme.dockClearance {
+            scroll.automaticallyAdjustsContentInsets = false
+            scroll.contentInsets = NSEdgeInsets(top: 0, left: 0, bottom: Theme.dockClearance, right: 0)
+            scroll.scrollerInsets = NSEdgeInsets(top: 0, left: 0, bottom: -Theme.dockClearance, right: 0)
+        }
+        // before anything is drawn, so that the first page does not flash by
+        if let place = start, document != nil, bounds.width > 50, bounds.height > 50 {
+            start = nil
+            if let startScale { scaleFactor = startScale }
+            startScale = nil
+            go(to: place)
+        }
     }
 
     /// Something in the window (the floating dock) covers the page at the pointer.
@@ -204,7 +285,8 @@ final class AnnotatingPDFView: PDFView, NSPopoverDelegate {
     // MARK: - Linked paragraphs
 
     private func watchScrolling() {
-        guard let clip = documentView?.enclosingScrollView?.contentView else { return }
+        guard let clip = documentView?.enclosingScrollView?.contentView, clip !== watchedClip else { return }
+        watchedClip = clip
         if let clipObserver { NotificationCenter.default.removeObserver(clipObserver) }
         clip.postsBoundsChangedNotifications = true
         clipObserver = NotificationCenter.default.addObserver(forName: NSView.boundsDidChangeNotification, object: clip, queue: .main) { [weak self] _ in
@@ -342,11 +424,35 @@ final class AnnotatingPDFView: PDFView, NSPopoverDelegate {
 
     // MARK: - Mouse
 
+    /// Where the page was when the mouse went down on a link.
+    private var linkStart: ReadingPlace?
+
+    private func isLink(at loc: NSPoint) -> Bool {
+        guard let page = page(for: loc, nearest: false), let a = page.annotation(at: convert(loc, to: page)), a.type == "Link" else { return false }
+        return a.url == nil
+    }
+
+    private func linkFollowed() {
+        guard let from = linkStart else { return }
+        linkStart = nil
+        annotationDelegate?.pdfView(self, followedLinkFrom: from)
+    }
+
+    /// The back and forward buttons some mice have.
+    override func otherMouseDown(with event: NSEvent) {
+        switch event.buttonNumber {
+        case 3: annotationDelegate?.goBack()
+        case 4: annotationDelegate?.goForward()
+        default: super.otherMouseDown(with: event)
+        }
+    }
+
     override func mouseDown(with event: NSEvent) {
         hideSelectionBar()
         annotationDelegate?.pdfViewDidBecomeActive(self)
         window?.makeFirstResponder(self)
         let loc = convert(event.locationInWindow, from: nil)
+        linkStart = tool == .select && isLink(at: loc) ? place : nil
         switch tool {
         case .select:
             if event.clickCount == 1, let (a, page) = userAnnotation(at: loc),
@@ -357,6 +463,7 @@ final class AnnotatingPDFView: PDFView, NSPopoverDelegate {
             super.mouseDown(with: event)
             // as below: the mouse may already be up again
             if NSEvent.pressedMouseButtons & 1 == 0, let window {
+                linkFollowed()
                 selectionFinished(at: convert(window.mouseLocationOutsideOfEventStream, from: nil))
             }
         case .highlight, .underline, .strikeout:
@@ -398,6 +505,7 @@ final class AnnotatingPDFView: PDFView, NSPopoverDelegate {
             finishMarkup()
         case .select:
             super.mouseUp(with: event)
+            linkFollowed()
             selectionFinished(at: convert(event.locationInWindow, from: nil))
         }
     }

@@ -2,9 +2,10 @@ import PDFKit
 import SwiftUI
 
 struct ReaderView: View {
-    @ObservedObject var doc: ReaderDocument
+    @Bindable var doc: ReaderDocument
     @Environment(\.readingTheme) private var theme
-    @ViewState private var columnVisibility: NavigationSplitViewVisibility = .detailOnly
+    @ViewState private var columnVisibility: NavigationSplitViewVisibility =
+        UserDefaults.standard.bool(forKey: SettingsKey.sidebarOpen) ? .all : .detailOnly
 
     var body: some View {
         NavigationSplitView(columnVisibility: $columnVisibility) {
@@ -18,9 +19,10 @@ struct ReaderView: View {
         .toolbar { toolbar }
         .toolbarBackground(theme.toolbar.map(AnyShapeStyle.init) ?? AnyShapeStyle(.bar), for: .windowToolbar)
         .toolbarBackground(theme.toolbar == nil ? .automatic : .visible, for: .windowToolbar)
-        .focusedSceneObject(doc)
+        .focusedSceneValue(\.reader, doc)
         .onChange(of: doc.sidebarTab) { if columnVisibility == .detailOnly { columnVisibility = .all } }
         .onChange(of: doc.focusSearch) { if doc.focusSearch { columnVisibility = .all } }
+        .onChange(of: columnVisibility) { UserDefaults.standard.set(columnVisibility != .detailOnly, forKey: SettingsKey.sidebarOpen) }
         .onDisappear { doc.close() }
         .alert("提示", isPresented: Binding(get: { doc.notice.map { !ReaderDocument.quietNotices.contains($0) } ?? false },
                                           set: { if !$0 { doc.notice = nil } })) {
@@ -105,7 +107,7 @@ struct ColorDots: View {
 }
 
 struct TranslateButton: View {
-    @ObservedObject var doc: ReaderDocument
+    let doc: ReaderDocument
     @Environment(\.readingTheme) private var theme
 
     var body: some View {
@@ -184,7 +186,7 @@ private struct FilledSegmentStyle: ButtonStyle {
 
 /// "文档类型" submenu: the engine's guess or a fixed type, remembered per document.
 struct DocumentTypePicker: View {
-    @ObservedObject var doc: ReaderDocument
+    let doc: ReaderDocument
 
     var body: some View {
         Picker("文档类型", selection: Binding(get: { doc.documentType }, set: { doc.setDocumentType($0) })) {

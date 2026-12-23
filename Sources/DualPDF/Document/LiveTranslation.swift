@@ -95,6 +95,7 @@ final class LiveTranslation {
             for (k, i) in next.enumerated() {
                 guard let page = file.page(at: k)?.copy() as? PDFPage, let old = document.page(at: i) else { continue }
                 AnnotationCarrier.carry(from: old, to: page)
+                LinkBorders.hide(on: page)
                 // this order keeps the scroll position
                 document.insert(page, at: i + 1)
                 document.removePage(at: i)

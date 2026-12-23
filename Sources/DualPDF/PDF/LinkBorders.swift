@@ -1,12 +1,19 @@
 import PDFKit
 
-/// Papers made with LaTeX have red and green boxes around every citation and
-/// link. They are hidden on screen; the file keeps them, also when annotations
-/// are saved into it.
+/// Papers made with LaTeX have colored boxes around every citation and link.
+/// They are hidden on screen; the file keeps them, also when annotations are
+/// saved into it.
 @MainActor
 final class LinkBorders {
-    private var hidden: [(border: PDFBorder, width: CGFloat)] = []
-    private var done = IndexSet()
+    /// Boxes that were hidden, and the pages they are on.
+    struct Hidden: @unchecked Sendable {
+        fileprivate var borders: [(border: PDFBorder, width: CGFloat)] = []
+        fileprivate var pages = IndexSet()
+    }
+
+    private var hidden: Hidden
+
+    init(_ hidden: Hidden = Hidden()) { self.hidden = hidden }
 
     // Only the width of the existing border changes: giving a link another
     // border, even the old one again, makes PDFKit write it differently.
@@ -22,28 +29,29 @@ final class LinkBorders {
     /// For a page that is only drawn, never saved.
     nonisolated static func hide(on page: PDFPage) { _ = clear(page) }
 
-    /// The pages around `index` at once, the others bit by bit.
-    func hide(in doc: PDFDocument, around index: Int) {
-        for i in max(0, index - 3)..<min(doc.pageCount, index + 4) { hide(doc, i) }
-        Task { [weak self] in
-            for i in 0..<doc.pageCount {
-                guard let self else { return }
-                self.hide(doc, i)
-                if i % 8 == 7 { try? await Task.sleep(nanoseconds: 15_000_000) }
-            }
+    /// For a document that is not on screen yet, so any thread will do.
+    nonisolated static func hide(in doc: PDFDocument, pages: Range<Int>) -> Hidden {
+        var out = Hidden()
+        for i in pages.clamped(to: 0..<doc.pageCount) {
+            out.pages.insert(i)
+            if let page = doc.page(at: i) { out.borders += clear(page) }
         }
+        return out
     }
 
-    private func hide(_ doc: PDFDocument, _ i: Int) {
-        guard !done.contains(i), let page = doc.page(at: i) else { return }
-        done.insert(i)
-        hidden += Self.clear(page)
+    /// The pages that are about to be drawn. Not all of them at once: a long
+    /// book has thousands of links, which would then stay in memory.
+    func hide(in doc: PDFDocument, around index: Int, reach: Int = 3) {
+        for i in max(0, index - reach)..<min(doc.pageCount, index + reach + 1) where !hidden.pages.contains(i) {
+            hidden.pages.insert(i)
+            if let page = doc.page(at: i) { hidden.borders += Self.clear(page) }
+        }
     }
 
     /// Runs `write` with the boxes as they are in the file.
     func restored<T>(_ write: () -> T) -> T {
-        for h in hidden { h.border.lineWidth = h.width }
-        defer { for h in hidden { h.border.lineWidth = 0 } }
+        for h in hidden.borders { h.border.lineWidth = h.width }
+        defer { for h in hidden.borders { h.border.lineWidth = 0 } }
         return write()
     }
 }

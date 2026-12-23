@@ -43,7 +43,7 @@ cp -R build/DualPDF.app /Applications/
 
 ## 快速上手
 
-1. 打开 PDF（⌘O、拖进窗口，或在 Finder 里用 DualPDF 打开）。欢迎页按封面列出最近的文档，点“继续阅读”会回到上次看到的那一页。
+1. 打开 PDF（⌘O、拖进窗口，或在 Finder 里用 DualPDF 打开）。欢迎页按封面列出最近的文档，点“继续阅读”会回到上次看到的确切位置，缩放和视图也和离开时一样。
 2. 点右上角的 **翻译**（⇧⌘T）。默认使用内置本地模型，**第一次翻译**会自动：
    - 下载翻译模型（Hy-MT3 7B 约 5.1 GB，支持断点续传并校验 SHA-256，只需一次）；
    - 安装排版引擎：在应用数据目录建一个独立的 Python 环境，装上 PyMuPDF 和 fontTools（约 30 MB，大约 1 分钟），不影响系统 Python。
@@ -116,7 +116,9 @@ cp -R build/DualPDF.app /Applications/
 - **批注不会悄悄丢**：关窗口和退出前会先保存。如果原 PDF 是只读的、被移走了，或打开之后被其他程序改过，不会直接覆盖，会提示你另存副本或覆盖。
 - **分栏宽度**：拖动两栏之间的把手调整，双击恢复左右等宽。
 - **引用外框**：LaTeX 论文里引用和链接的红绿色方框在屏幕上不显示，链接照常可点，PDF 文件里的方框不变。
-- 边栏（⌘F 打开搜索）：缩略图、目录（标出当前章节）、**批注列表**（按页分组，可筛选原文 / 译文，可导出 Markdown）、**同时搜索原文和译文**。
+- 边栏：缩略图、目录（标出当前章节）、**批注列表**（按页分组，可筛选原文 / 译文，可导出 Markdown）、搜索。
+- **搜索**（⌘F）：同时找原文和译文，⌘G / ⇧⌘G 到下一个 / 上一个。不分大小写、全角半角和重音，跨行的和被连字符断开的词也能找到。
+- **来回跳转**：点了文中的引用或链接后，窗格顶部会出现“返回第 N 页”；也可以用 ⌘[ 返回、⌘] 前进，或鼠标侧键。⌥⌘G 跳转到指定页。
 
 ## 导出
 
@@ -182,9 +184,10 @@ Package.swift                 SwiftPM 工程（tools 6.0，Swift 5 语言模式�
 Sources/DualPDF/
   App/                        应用入口、窗口管理（每个文件只开一个窗口）、菜单
   Document/ReaderDocument.swift  文档状态：翻译流程、自动保存、搜索、导出
+  Document/LoadedDocument.swift  在后台打开文档
   Document/LiveTranslation.swift  边翻边看：把翻好的页面排版后换到译文里
   Document/Library.swift      最近的文档：阅读位置、封面
-  PDF/                        PDFView 子类（批注工具）、双栏同步滚动、段落联动（ParagraphLinks.swift）、隐藏引用外框（LinkBorders.swift）、把批注带到新译文（AnnotationCarrier.swift）、工具与颜色定义
+  PDF/                        PDFView 子类（批注工具）、调整大小时先缩放后重画（PaneCanvas.swift）、搜索（TextSearch.swift）、双栏同步滚动、段落联动（ParagraphLinks.swift）、隐藏引用外框（LinkBorders.swift）、把批注带到新译文（AnnotationCarrier.swift）、工具与颜色定义
   Translation/                各翻译服务、批量提示词格式、翻译缓存、翻译顺序（TranslationQueue.swift）
   Engine/EngineManager.swift  排版引擎的安装、检测与调用
   Views/                      界面：欢迎页（WelcomeView.swift）、双栏、翻译进度（TranslatePlaceholder.swift）、底部工具条（ReaderDock.swift）、选中文字的工具条（SelectionBar.swift）、边栏、工具栏、设置、弹窗

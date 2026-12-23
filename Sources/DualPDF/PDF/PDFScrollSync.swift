@@ -97,7 +97,14 @@ final class PDFScrollSync {
         if abs(sDoc.frame.height - dDoc.frame.height) < 2 {
             var origin = dClip.bounds.origin
             origin.y = sClip.bounds.origin.y
-            if abs(sDoc.frame.width - dDoc.frame.width) < 2 { origin.x = sClip.bounds.origin.x }
+            // How far the pages reach beyond each side. A side with room to spare
+            // centres them itself, by a negative offset that is only right for its own width.
+            let hidden = sDoc.frame.width - sClip.bounds.width, room = dDoc.frame.width - dClip.bounds.width
+            if room <= 0 {
+                origin.x = room / 2
+            } else if hidden > 0 {
+                origin.x = min(max(sClip.bounds.origin.x / hidden, 0), 1) * room
+            }
             dClip.scroll(to: origin)
             dClip.enclosingScrollView?.reflectScrolledClipView(dClip)
         } else {

@@ -108,6 +108,8 @@ enum SettingsKey {
     static let linkParagraphs = "linkParagraphs"
     static let readingTheme = "readingTheme"
     static let autoHideDock = "autoHideDock"
+    static let sidebarOpen = "sidebarOpen"
+    static let sidebarTab = "sidebarTab"
     static let recentFiles = "recentFiles"
     static let readingRecords = "readingRecords"
     static let localModel = "localModel"

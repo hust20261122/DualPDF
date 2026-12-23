@@ -1,6 +1,6 @@
 import AppKit
-import Combine
-import NaturalLanguage
+import Observation
+import os
 import PDFKit
 import SwiftUI
 import UniformTypeIdentifiers
@@ -75,11 +75,14 @@ enum TranslationScope {
 }
 
 struct SearchHit: Identifiable {
-    let id = UUID()
+    let id: Int
     let pane: Pane
-    let selection: PDFSelection
     let pageIndex: Int
-    let context: String
+    /// in the text of the page
+    let range: NSRange
+    let before: String
+    let match: String
+    let after: String
 }
 
 struct AnnotationItem: Identifiable {
@@ -93,7 +96,7 @@ struct AnnotationItem: Identifiable {
 }
 
 /// Tells whether a file is still the one that was read.
-struct FileStamp: Equatable {
+struct FileStamp: Equatable, Sendable {
     let modified: Date
     let size: Int
 
@@ -106,89 +109,119 @@ struct FileStamp: Equatable {
 }
 
 /// One open PDF and everything that belongs to its window.
+///
+/// Views are redrawn only for the properties they read. What no view shows is
+/// marked as ignored.
 @MainActor
-final class ReaderDocument: ObservableObject, AnnotatingPDFViewDelegate {
+@Observable
+final class ReaderDocument: AnnotatingPDFViewDelegate {
     let url: URL
-    let original: PDFDocument
-    @Published private(set) var translated: PDFDocument?
-    @Published private(set) var translatedLang: String?
+    private(set) var original: PDFDocument
+    private(set) var translated: PDFDocument?
+    private(set) var translatedLang: String?
     /// Where paragraphs are whose translation is still to come, by page (points,
     /// origin at the top left); shown faintly on the translated side.
-    @Published private(set) var pending: [Int: [CGRect]] = [:]
+    private(set) var pending: [Int: [CGRect]] = [:]
     /// pages with the first translated paragraphs on screen
     private(set) var startedPages: Set<Int> = []
-    private var run: Run?
-    private var live: LiveTranslation?
-    private(set) var closed = false
+    @ObservationIgnored private var run: Run?
+    @ObservationIgnored private var live: LiveTranslation?
+    @ObservationIgnored private(set) var closed = false
 
-    @Published var viewMode: ViewMode = .dual
-    @Published var tool: AnnotationTool = .select
-    @Published var color: AnnotationColor = .yellow
-    @Published var sidebarTab: SidebarTab = .thumbnails
-    @Published var currentPageIndex = 0 {
+    var viewMode: ViewMode = .dual {
+        willSet { if newValue != viewMode { place = primaryView?.place ?? place } }
+        didSet { if viewMode != oldValue { rewire() } }
+    }
+    var tool: AnnotationTool = .select
+    var color: AnnotationColor = .yellow
+    var sidebarTab: SidebarTab = .thumbnails { didSet { UserDefaults.standard.set(sidebarTab.rawValue, forKey: SettingsKey.sidebarTab) } }
+    var currentPageIndex = 0 {
         didSet {
-            guard currentPageIndex != oldValue else { return }
+            guard currentPageIndex != oldValue, !closed else { return }
+            prepareToDraw(currentPageIndex)
+            markResults()
             Recents.shared.note(url) { $0.page = self.currentPageIndex }
             if run != nil { followReader() }
         }
     }
     /// zoom of the main view (1 = 100%)
-    @Published private(set) var scale: CGFloat = 1
-    @Published private(set) var annotationRevision = 0
-    @Published private(set) var viewsRevision = 0
-    @Published var phase: TranslationPhase = .idle
-    @Published private(set) var step: TranslationStep = .prepare
+    private(set) var scale: CGFloat = 1
+    private(set) var annotationRevision = 0
+    var phase: TranslationPhase = .idle { didSet { if phase.isRunning != isTranslating { isTranslating = phase.isRunning } } }
+    /// for views that don't show the progress, which changes all the time
+    private(set) var isTranslating = false
+    private(set) var step: TranslationStep = .prepare
     /// "约剩 3 分钟", once there is enough to go by
-    @Published private(set) var timeLeft: String?
+    private(set) var timeLeft: String?
     let dock = DockPresence()
     /// the reader's choice for this document (.auto = use the engine's guess)
-    @Published private(set) var documentType: DocumentType = .auto
+    private(set) var documentType: DocumentType = .auto
     /// what the engine guessed the last time it analysed the document
-    @Published private(set) var detectedType: DocumentType?
-    @Published var notice: String?
-    @Published var searchText = ""
-    @Published private(set) var searchResults: [SearchHit] = []
-    @Published var focusSearch = false
+    private(set) var detectedType: DocumentType?
+    var notice: String?
 
-    private(set) weak var originalView: AnnotatingPDFView?
-    private(set) weak var translatedView: AnnotatingPDFView?
-    private(set) var activePane: Pane = .original
-    let sync = PDFScrollSync()
-    private let linkBorders = LinkBorders()
+    var searchText = ""
+    private(set) var searchResults: [SearchHit] = []
+    /// the result the reader is at
+    private(set) var currentHit: Int?
+    /// what `searchResults` are the results of
+    private(set) var searched = ""
+    var focusSearch = false
+    /// The page number in the dock is to be typed.
+    var focusPage = false
+
+    /// Where the reader was before following links and the like.
+    private(set) var pastPlaces: [ReadingPlace] = []
+    private(set) var nextPlaces: [ReadingPlace] = []
+    /// where the last jump ended
+    @ObservationIgnored private var landing: ReadingPlace?
+    /// where a view that appears starts
+    @ObservationIgnored private(set) var place = ReadingPlace()
+
+    @ObservationIgnored private(set) weak var originalView: AnnotatingPDFView?
+    @ObservationIgnored private(set) weak var translatedView: AnnotatingPDFView?
+    /// The views stay while the other side is read alone: showing them again needs no drawing.
+    @ObservationIgnored private var views: [Pane: AnnotatingPDFView] = [:]
+    @ObservationIgnored private(set) var activePane: Pane = .original
+    @ObservationIgnored let sync = PDFScrollSync()
+    @ObservationIgnored private let originalBorders: LinkBorders
+    @ObservationIgnored private var translatedBorders: LinkBorders
 
     let storageDir: URL
-    private var dirtyOriginal = false
-    private var dirtyTranslated = false
+    @ObservationIgnored private var dirtyOriginal = false
+    @ObservationIgnored private var dirtyTranslated = false
     /// the file as it was when it was read or written here the last time
-    private var knownFile: FileStamp?
+    @ObservationIgnored private var knownFile: FileStamp?
     /// The window is closing or the app quits: nothing can wait for later.
-    private var closing = false
+    @ObservationIgnored private var closing = false
     /// The reader was told that the notes can't go into the file: not again after every note.
-    private var toldAboutFile = false
+    @ObservationIgnored private var toldAboutFile = false
     /// the documents of all windows
     private static let all = NSHashTable<ReaderDocument>.weakObjects()
     static var open: [ReaderDocument] { all.allObjects.filter { !$0.closed } }
     /// The complete translation is being written: notes are saved with it.
-    private var isRendering = false
-    private var job: Task<Void, Never>?
-    private var searchTask: Task<Void, Never>?
-    private var autosaveTimer: Timer?
-    private var pageObserver: NSObjectProtocol?
-    private var scaleObserver: NSObjectProtocol?
+    @ObservationIgnored private var isRendering = false
+    @ObservationIgnored private var job: Task<Void, Never>?
+    @ObservationIgnored private var searchTask: Task<Void, Never>?
+    @ObservationIgnored private var markTask: Task<Void, Never>?
+    /// which of `searchResults` are on a page, and the pages where they are marked
+    @ObservationIgnored private var hitsOnPage: [Int: Range<Int>] = [:]
+    @ObservationIgnored private var markedPages = 0..<0
+    @ObservationIgnored private var texts: [Pane: (document: PDFDocument, pages: [SearchablePage])] = [:]
+    @ObservationIgnored private var autosaveTimer: Timer?
+    @ObservationIgnored private var pageObserver: NSObjectProtocol?
+    @ObservationIgnored private var scaleObserver: NSObjectProtocol?
 
     /// Notices shown as a short message above the dock instead of an alert.
     static let quietNotices: Set<String> = ["翻译完成", "批注已保存", "已复制"]
     /// which paragraph on one side belongs to which on the other; read when first needed
-    private var links: ParagraphLinks?
+    @ObservationIgnored private var links: ParagraphLinks?
 
-    /// "英语", "日语"…: the language set in the settings, or a guess from the first pages.
-    private(set) lazy var sourceLanguageName: String? = {
-        let set = TranslationSettings.current().sourceLang
-        if set != "auto" { return Languages.name(set) }
-        let sample = (0..<min(3, original.pageCount)).compactMap { original.page(at: $0)?.string }.joined(separator: "\n")
-        guard sample.count > 40, let lang = NLLanguageRecognizer.dominantLanguage(for: String(sample.prefix(4000))) else { return nil }
-        return Locale(identifier: "zh-Hans").localizedString(forLanguageCode: lang.rawValue)
-    }()
+    /// Some pages are pictures of text: only then PDFKit has to look for text in them.
+    let isScanned: Bool
+    /// "英语", "日语"…: the language set in the settings, or a guess from the first pages
+    let sourceLanguageName: String?
+    @ObservationIgnored private(set) lazy var outline: [OutlineNode] = original.outlineRoot.map { OutlineNode.flatten($0, in: original) } ?? []
 
     var title: String { url.deletingPathExtension().lastPathComponent }
     var pageCount: Int { original.pageCount }
@@ -204,89 +237,85 @@ final class ReaderDocument: ObservableObject, AnnotatingPDFViewDelegate {
 
     // MARK: - Init
 
-    init(url: URL) throws {
-        guard let doc = PDFDocument(url: url) else {
-            throw EngineError(message: "无法打开这个文件，它可能不是有效的 PDF。")
-        }
-        if doc.isLocked && !doc.unlock(withPassword: "") {
-            throw EngineError(message: "这个 PDF 已加密，请先用“预览”解锁后再打开。")
-        }
-        self.url = url
-        self.original = doc
-        self.storageDir = EngineManager.appSupport
-            .appendingPathComponent("Library", isDirectory: true)
-            .appendingPathComponent(Self.documentKey(doc, url: url), isDirectory: true)
-        do {
-            try FileManager.default.createDirectory(at: storageDir, withIntermediateDirectories: true)
-        } catch {
-            Log.error("document", "no folder for translations: \(error.localizedDescription)")
-        }
-        knownFile = FileStamp(url)
-        Self.all.add(self)
-        Log.info("document", "\(logName) opened, \(doc.pageCount) pages, \((knownFile?.size ?? 0) >> 10) KB")
-        loadDocumentType()
-        loadExistingTranslation()
-        Recents.shared.add(url)
-        if let page = Recents.shared.record(url)?.page, page < doc.pageCount { currentPageIndex = page }
-        Recents.shared.note(url) { $0.pages = doc.pageCount; $0.translated = self.translatedLang }
-        linkBorders.hide(in: doc, around: currentPageIndex)
-        if let cover = doc.page(at: 0) { CoverStore.shared.keep(cover, for: url) }
+    /// Reads the file in the background: the window stays alive meanwhile.
+    static func open(_ url: URL) async throws -> ReaderDocument {
+        let library = EngineManager.appSupport.appendingPathComponent("Library", isDirectory: true)
+        let page = Recents.shared.record(url)?.page ?? 0
         let settings = TranslationSettings.current()
-        if translated == nil, settings.provider == .local { LocalModelServer.shared.prepare(.resolve(settings.localModel)) }
+        let loaded = try await Task.detached(priority: .userInitiated) {
+            try LoadedDocument(url: url, library: library, page: page, settings: settings)
+        }.value
+        return ReaderDocument(loaded)
     }
 
-    /// Identifies the document by its content rather than its bytes, so saving
-    /// annotations into the file keeps the link to its translation.
-    private static func documentKey(_ doc: PDFDocument, url: URL) -> String {
-        var s = "\(doc.pageCount)"
-        var hasText = false
-        for i in 0..<min(doc.pageCount, 4) {
-            guard let page = doc.page(at: i) else { continue }
-            let text = page.string ?? ""
-            hasText = hasText || !text.isEmpty
-            s += "|\(page.bounds(for: .mediaBox))|\(text.prefix(4000))"
+    private init(_ loaded: LoadedDocument) {
+        url = loaded.url
+        original = loaded.original
+        storageDir = loaded.storageDir
+        translated = loaded.translated?.document
+        translatedLang = loaded.translated?.lang
+        documentType = loaded.info?.type ?? .auto
+        detectedType = loaded.info?.detected
+        isScanned = loaded.isScanned
+        sourceLanguageName = loaded.language
+        originalBorders = LinkBorders(loaded.originalBorders)
+        translatedBorders = LinkBorders(loaded.translatedBorders)
+        knownFile = loaded.stamp
+        links = loaded.links
+        if let tab = UserDefaults.standard.string(forKey: SettingsKey.sidebarTab).flatMap(SidebarTab.init) { sidebarTab = tab }
+        Self.all.add(self)
+        Log.info("document", "\(logName) opened, \(pageCount) pages\(isScanned ? ", scanned" : ""), \((knownFile?.size ?? 0) >> 10) KB")
+        Recents.shared.add(url)
+        if let record = Recents.shared.record(url), record.page < pageCount {
+            currentPageIndex = record.page
+            place = record.place.flatMap { abs($0.page - record.page) <= 1 ? $0 : nil } ?? ReadingPlace(page: record.page)
+            if let mode = record.mode.flatMap(ViewMode.init) { viewMode = mode }
         }
-        if !hasText { s += "|" + url.path }
-        return StableHash.hex(s, length: 24)
+        Recents.shared.note(url) { $0.pages = self.pageCount; $0.translated = self.translatedLang }
+        if let cover = original.page(at: 0) { CoverStore.shared.keep(cover, for: url) }
+        let settings = TranslationSettings.current()
+        if translated == nil, settings.provider == .local { LocalModelServer.shared.prepare(.resolve(settings.localModel)) }
     }
 
     /// Names the document in the log without giving away its title.
     private var logName: String { String(storageDir.lastPathComponent.prefix(8)) }
 
     func translatedURL(for lang: String) -> URL {
-        storageDir.appendingPathComponent("translated-\(lang).pdf")
+        LoadedDocument.translatedURL(in: storageDir, lang: lang)
     }
 
-    private func loadExistingTranslation() {
-        let lang = TranslationSettings.current().targetLang
-        var candidates = [lang]
-        if let files = try? FileManager.default.contentsOfDirectory(atPath: storageDir.path) {
-            candidates += files.filter { $0.hasPrefix("translated-") && $0.hasSuffix(".pdf") }
-                .map { String($0.dropFirst("translated-".count).dropLast(4)) }
-        }
-        for l in candidates {
-            let u = translatedURL(for: l)
-            if FileManager.default.fileExists(atPath: u.path), let d = PDFDocument(url: u), d.pageCount == original.pageCount {
-                translated = d
-                translatedLang = l
-                return
-            }
+    /// Keeps where the reader is, for the next time.
+    func notePlace() {
+        guard !closed, let view = primaryView, let place = view.place else { return }
+        let zoom = view.autoScales ? nil : Double(view.scaleFactor)
+        Recents.shared.note(url) {
+            $0.page = self.currentPageIndex
+            $0.place = place
+            $0.zoom = zoom
+            $0.mode = self.viewMode.rawValue
         }
     }
 
     func close() {
         guard !closed else { return }
         settleNotes(canCancel: false)
+        notePlace()
         closed = true
         job?.cancel()
         live?.stop()
         searchTask?.cancel()
+        markTask?.cancel()
         Recents.shared.save()
         sync.detach()
         // SwiftUI can keep the views of a closed window for a long time, and they
         // keep the pages they have drawn
-        originalView?.release()
-        translatedView?.release()
+        views.values.forEach { $0.release() }
+        views = [:]
+        texts = [:]
+        searchResults = []
+        translated = nil
+        translatedBorders = LinkBorders()
+        original = PDFDocument()        // SwiftUI holds on to this object, too
         if let pageObserver { NotificationCenter.default.removeObserver(pageObserver) }
         if let scaleObserver { NotificationCenter.default.removeObserver(scaleObserver) }
         // malloc keeps what a long document gave back (hundreds of MB): hand it to the system
@@ -295,12 +324,32 @@ final class ReaderDocument: ObservableObject, AnnotatingPDFViewDelegate {
 
     // MARK: - Views
 
-    func register(view: AnnotatingPDFView, for pane: Pane) {
+    /// Pages around this one are about to be shown.
+    func prepareToDraw(_ index: Int, reach: Int = 3) {
+        originalBorders.hide(in: original, around: index, reach: reach)
+        if let translated { translatedBorders.hide(in: translated, around: index, reach: reach) }
+    }
+
+    /// The view of one side, the same one every time that side is shown.
+    func view(for pane: Pane) -> AnnotatingPDFView {
+        let known = views[pane]
+        let view = known ?? AnnotatingPDFView(frame: .zero)
+        if known == nil {
+            view.pane = pane
+            view.annotationDelegate = self
+            view.recognizesText = isScanned
+            view.keepsPreviews = pageCount <= 400
+            view.startScale = Recents.shared.record(url)?.zoom.map { CGFloat($0) }
+            views[pane] = view
+        }
+        // where the other side is, or else where the reader was
+        let other = pane == .original ? translatedView : originalView
+        view.start = (other?.window == nil ? nil : other?.place) ?? place
         switch pane {
         case .original: originalView = view
         case .translated: translatedView = view
         }
-        rewire()
+        return view
     }
 
     func rewire() {
@@ -326,7 +375,6 @@ final class ReaderDocument: ObservableObject, AnnotatingPDFViewDelegate {
                     }
                 }
             }
-            self.viewsRevision += 1
         }
     }
 
@@ -343,6 +391,16 @@ final class ReaderDocument: ObservableObject, AnnotatingPDFViewDelegate {
 
     func pdfViewDidBecomeActive(_ view: AnnotatingPDFView) {
         activePane = view.pane
+    }
+
+    func pdfViewDidMove(_ view: AnnotatingPDFView) {
+        if !closed { rewire() }
+    }
+
+    func pdfViewOtherSide(of view: AnnotatingPDFView) -> AnnotatingPDFView? {
+        guard viewMode == .dual, sync.enabled, let other = view.pane == .original ? translatedView : originalView,
+              other.window != nil, other.document != nil else { return nil }
+        return other
     }
 
     func pdfViewRequestsTool(_ tool: AnnotationTool) {
@@ -375,34 +433,85 @@ final class ReaderDocument: ObservableObject, AnnotatingPDFViewDelegate {
     // MARK: - Navigation & zoom
 
     func go(toPage index: Int) {
-        guard let page = original.page(at: max(0, min(pageCount - 1, index))) else { return }
-        if let v = primaryView, let doc = v.document, let p = doc.page(at: original.index(for: page)) {
-            v.go(to: p)
+        let index = max(0, min(pageCount - 1, index))
+        prepareToDraw(index)
+        jump { [self] in
+            if let v = primaryView, let p = v.document?.page(at: index) { v.go(to: p) }
+            currentPageIndex = index
         }
-        currentPageIndex = index
     }
 
     func go(to outline: PDFOutline) {
-        guard let v = originalView ?? primaryView else { return }
-        if let dest = outline.destination, let page = dest.page {
+        jump { [self] in
+            guard let v = originalView ?? primaryView else { return }
+            guard let dest = outline.destination ?? (outline.action as? PDFActionGoTo)?.destination, let page = dest.page else { return }
+            prepareToDraw(original.index(for: page))
             if v === originalView {
                 v.go(to: dest)
             } else if let p = v.document?.page(at: original.index(for: page)) {
-                v.go(to: p)
+                v.go(to: PDFDestination(page: p, at: dest.point))
             }
-        } else if let action = outline.action as? PDFActionGoTo {
-            v.go(to: action.destination)
         }
     }
 
     func reveal(_ item: AnnotationItem) {
-        if item.pane == .translated && viewMode == .original { viewMode = .dual }
-        if item.pane == .original && viewMode == .translation { viewMode = .dual }
-        DispatchQueue.main.async { [weak self] in
-            guard let self else { return }
-            let v = item.pane == .original ? self.originalView : self.translatedView
-            v?.go(to: item.annotation.bounds.insetBy(dx: -40, dy: -80), on: item.page)
+        prepareToDraw(item.pageIndex)
+        show(item.pane) { [self] view in
+            jump { view.go(to: item.annotation.bounds.insetBy(dx: -40, dy: -80), on: item.page) }
         }
+    }
+
+    /// Runs `action` with the view of one side, which may have to appear first.
+    private func show(_ pane: Pane, _ action: @escaping (AnnotatingPDFView) -> Void) {
+        if pane == .translated && viewMode == .original || pane == .original && viewMode == .translation {
+            viewMode = .dual
+            // the page has to be laid out before it can be scrolled
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) { [weak self] in
+                if let v = self?.views[pane], v.window != nil { action(v) }
+            }
+        } else if let v = views[pane] {
+            action(v)
+        }
+    }
+
+    // MARK: - Going back
+
+    /// Runs `move` and remembers where the reader came from.
+    private func jump(_ move: () -> Void) {
+        let before = primaryView?.place
+        move()
+        guard let before else { return }
+        // PDFKit scrolls a moment after it was told to
+        DispatchQueue.main.async { [weak self] in self?.left(before) }
+    }
+
+    /// The page moved to another place by itself. Places where the reader only
+    /// passed by, like the results of a search on the way to the right one, are
+    /// not worth going back to.
+    private func left(_ before: ReadingPlace) {
+        guard let now = primaryView?.place, !now.isNear(before) else { return }
+        if landing.map({ !$0.isNear(before) }) ?? true, pastPlaces.last?.isNear(before) != true {
+            pastPlaces.append(before)
+            if pastPlaces.count > 50 { pastPlaces.removeFirst() }
+        }
+        nextPlaces = []
+        landing = now
+    }
+
+    func goBack() { travel(from: &pastPlaces, to: &nextPlaces) }
+    func goForward() { travel(from: &nextPlaces, to: &pastPlaces) }
+
+    private func travel(from: inout [ReadingPlace], to: inout [ReadingPlace]) {
+        guard let v = primaryView, let target = from.popLast() else { return }
+        if let here = v.place { to.append(here) }
+        prepareToDraw(target.page)
+        v.go(to: target)
+        landing = v.place
+        currentPageIndex = target.page
+    }
+
+    func pdfView(_ view: AnnotatingPDFView, followedLinkFrom place: ReadingPlace) {
+        DispatchQueue.main.async { [weak self] in self?.left(place) }
     }
 
     func zoomIn() { primaryView?.zoomIn(nil) }
@@ -441,7 +550,7 @@ final class ReaderDocument: ObservableObject, AnnotatingPDFViewDelegate {
         }
         // replacing a protected file would work, but it is protected for a reason
         if FileManager.default.fileExists(atPath: url.path), !FileManager.default.isWritableFile(atPath: url.path) { return .failed }
-        guard linkBorders.restored({ Self.writeAtomically(original, to: url) }) else { return .failed }
+        guard originalBorders.restored({ Self.writeAtomically(original, to: url) }) else { return .failed }
         dirtyOriginal = false
         toldAboutFile = false
         knownFile = FileStamp(url)
@@ -452,7 +561,7 @@ final class ReaderDocument: ObservableObject, AnnotatingPDFViewDelegate {
         autosaveTimer?.invalidate()
         var saved = true
         if dirtyTranslated, !isRendering || closing, let translated, let lang = translatedLang {
-            if Self.writeAtomically(translated, to: translatedURL(for: lang)) {
+            if translatedBorders.restored({ Self.writeAtomically(translated, to: translatedURL(for: lang)) }) {
                 dirtyTranslated = false
             } else {
                 saved = false
@@ -530,7 +639,7 @@ final class ReaderDocument: ObservableObject, AnnotatingPDFViewDelegate {
         panel.nameFieldStringValue = "\(title)（批注）.pdf"
         panel.allowedContentTypes = [.pdf]
         guard panel.runModal() == .OK, let dest = panel.url, allowsExport(to: dest) else { return false }
-        guard linkBorders.restored({ Self.writeAtomically(original, to: dest) }) else {
+        guard originalBorders.restored({ Self.writeAtomically(original, to: dest) }) else {
             notice = "保存失败，磁盘空间可能不足，或这个位置不能写入。"
             return false
         }
@@ -572,80 +681,169 @@ final class ReaderDocument: ObservableObject, AnnotatingPDFViewDelegate {
         focusSearch = true
     }
 
-    /// Search-result context that starts and ends on word boundaries (for spaced scripts).
-    static func snippet(_ raw: String, match: String) -> String {
-        var text = raw.replacingOccurrences(of: "\n", with: " ")
-        guard let r = text.range(of: match, options: [.caseInsensitive, .diacriticInsensitive]) else { return text }
-        let before = text[..<r.lowerBound], after = text[r.upperBound...]
-        var head = String(before), tail = String(after)
-        if let sp = head.firstIndex(of: " "), head.distance(from: head.startIndex, to: sp) > 0 {
-            head = "…" + head[head.index(after: sp)...]
-        }
-        if let sp = tail.lastIndex(of: " "), tail.distance(from: sp, to: tail.endIndex) > 1 {
-            tail = tail[..<sp] + "…"
-        }
-        text = head + text[r] + tail
-        return text
-    }
-
     func search(_ text: String) {
         searchTask?.cancel()
-        let query = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        let query = SearchablePage.query(text)
         guard !query.isEmpty else {
             searchResults = []
-            originalView?.highlightedSelections = nil
-            translatedView?.highlightedSelections = nil
+            currentHit = nil
+            searched = ""
+            markTask?.cancel()
+            views.values.forEach { $0.highlightedSelections = nil }
             return
         }
         searchTask = Task { [weak self] in
-            for doc in [self?.original, self?.translated] { if let doc { await Self.readText(of: doc) } }
-            guard !Task.isCancelled else { return }
-            self?.find(query)
+            var pages: [(Pane, [SearchablePage])] = []
+            for pane in [Pane.original, .translated] {
+                guard let text = await self?.searchableText(of: pane) else { continue }
+                pages.append((pane, text))
+            }
+            let found = await Task.detached(priority: .userInitiated) { [pages] in Self.find(query, in: pages) }.value
+            guard !Task.isCancelled, let self else { return }
+            self.searchResults = found
+            self.searched = text
+            self.currentHit = nil
+            self.hitsOnPage = [:]
+            for hit in found { self.hitsOnPage[hit.pageIndex, default: hit.id..<hit.id] = (self.hitsOnPage[hit.pageIndex]?.lowerBound ?? hit.id)..<(hit.id + 1) }
+            self.markResults(again: true)
         }
     }
 
-    /// PDFKit works out the text of a page the first time it is asked for, a few
-    /// milliseconds each, and searching asks for all of them. Doing that bit by
-    /// bit beforehand keeps the window responsive; the search itself is quick.
-    private static func readText(of doc: PDFDocument) async {
+    /// The text of all pages is a second of work in a long book. Copies of the
+    /// document read it in the background and are gone afterwards; the one on
+    /// screen would keep it all in memory.
+    private func searchableText(of pane: Pane) async -> [SearchablePage]? {
+        guard let doc = pane == .original ? original : translated else { return nil }
+        if let known = texts[pane], known.document === doc { return known.pages }
+        let count = doc.pageCount
+        var file: URL?
+        if pane == .original {
+            if let knownFile, FileStamp(url) == knownFile { file = url }
+        } else if live == nil, !isRendering, let translatedLang {
+            file = translatedURL(for: translatedLang)
+        }
+        if let file, let pages = await Self.readText(of: file, pages: count) {
+            texts[pane] = (doc, pages)
+            return pages
+        }
+        // a translation in progress, or a file that is no longer the one that was opened
+        var raw: [String] = []
         var began = CACurrentMediaTime()
-        for i in 0..<doc.pageCount where !Task.isCancelled {
-            _ = doc.page(at: i)?.numberOfCharacters
-            if CACurrentMediaTime() - began > 0.006 {
+        for i in 0..<count {
+            if Task.isCancelled { return nil }
+            raw.append(doc.page(at: i)?.string ?? "")
+            if CACurrentMediaTime() - began > 0.005 {
                 try? await Task.sleep(nanoseconds: 1_000_000)
                 began = CACurrentMediaTime()
             }
         }
+        return await Task.detached(priority: .userInitiated) { [raw] in raw.map { SearchablePage($0) } }.value
     }
 
-    private func find(_ query: String) {
-        var hits: [SearchHit] = []
-        func collect(_ doc: PDFDocument?, _ pane: Pane, _ view: PDFView?) {
-            guard let doc else { return }
-            let sels = doc.findString(query, withOptions: [.caseInsensitive, .diacriticInsensitive])
-            for s in sels.prefix(500) {
-                guard let page = s.pages.first else { continue }
-                let ctx = s.copy() as! PDFSelection
-                ctx.extend(atStart: 24)
-                ctx.extend(atEnd: 40)
-                let snippet = Self.snippet(ctx.string ?? "", match: s.string ?? query)
-                hits.append(SearchHit(pane: pane, selection: s, pageIndex: doc.index(for: page), context: snippet))
+    /// Forty pages at a time from a fresh copy: a copy remembers what it has read.
+    private nonisolated static func readText(of file: URL, pages count: Int) async -> [SearchablePage]? {
+        let starts = Array(stride(from: 0, to: count, by: 40))
+        let next = OSAllocatedUnfairLock(initialState: 0)
+        return await withTaskGroup(of: [Int: [SearchablePage]]?.self) { group in
+            for _ in 0..<min(4, starts.count) {
+                group.addTask(priority: .userInitiated) {
+                    var out: [Int: [SearchablePage]] = [:]
+                    while true {
+                        let k = next.withLock { n in n += 1; return n - 1 }
+                        guard k < starts.count else { return out }
+                        if Task.isCancelled { return nil }
+                        let pages: [SearchablePage]? = autoreleasepool {
+                            guard let doc = PDFDocument(url: file), !doc.isLocked || doc.unlock(withPassword: ""), doc.pageCount == count else { return nil }
+                            return (starts[k]..<min(count, starts[k] + 40)).map { SearchablePage(doc.page(at: $0)?.string ?? "") }
+                        }
+                        guard let pages else { return nil }
+                        out[k] = pages
+                    }
+                }
             }
-            sels.forEach { $0.color = NSColor.systemYellow.withAlphaComponent(0.6) }
-            view?.highlightedSelections = sels
+            var done: [Int: [SearchablePage]] = [:]
+            for await some in group {
+                guard let some else { group.cancelAll(); return nil }
+                done.merge(some) { a, _ in a }
+            }
+            return starts.indices.flatMap { done[$0] ?? [] }
         }
-        collect(original, .original, originalView)
-        collect(translated, .translated, translatedView)
-        searchResults = hits
+    }
+
+    /// All places in reading order: page by page, the original before the translation.
+    private nonisolated static func find(_ query: [UInt16], in sides: [(Pane, [SearchablePage])]) -> [SearchHit] {
+        var hits: [SearchHit] = []
+        for i in 0..<(sides.map(\.1.count).max() ?? 0) {
+            for (pane, pages) in sides where i < pages.count {
+                for range in pages[i].find(query) {
+                    let words = pages[i].context(of: range)
+                    hits.append(SearchHit(id: hits.count, pane: pane, pageIndex: i, range: range, before: words.before, match: words.match, after: words.after))
+                }
+            }
+        }
+        return hits
+    }
+
+    private func selection(of hit: SearchHit) -> PDFSelection? {
+        (hit.pane == .original ? original : translated)?.page(at: hit.pageIndex)?.selection(for: hit.range)
+    }
+
+    /// Marks the results on the pages around the one being read.
+    private func markResults(again: Bool = false) {
+        guard !searchResults.isEmpty else {
+            if again { views.values.forEach { $0.highlightedSelections = nil } }
+            return
+        }
+        let here = currentPageIndex
+        if !again, markedPages.contains(max(0, here - 2)), markedPages.contains(min(pageCount - 1, here + 2)) { return }
+        markedPages = max(0, here - 6)..<min(pageCount, here + 7)
+        markTask?.cancel()
+        markTask = Task { [weak self, pages = markedPages] in
+            var marks: [Pane: [PDFSelection]] = [.original: [], .translated: []]
+            var began = CACurrentMediaTime()
+            for i in pages.sorted(by: { abs($0 - here) < abs($1 - here) }) {
+                for k in self?.hitsOnPage[i] ?? 0..<0 {
+                    guard let self, k < self.searchResults.count else { return }
+                    let hit = self.searchResults[k]
+                    if let s = self.selection(of: hit) {
+                        s.color = NSColor.systemYellow.withAlphaComponent(0.6)
+                        marks[hit.pane]?.append(s)
+                    }
+                    if CACurrentMediaTime() - began > 0.005 {
+                        try? await Task.sleep(nanoseconds: 1_000_000)
+                        if Task.isCancelled { return }
+                        began = CACurrentMediaTime()
+                    }
+                }
+            }
+            guard let self else { return }
+            for (pane, list) in marks { self.views[pane]?.highlightedSelections = list.isEmpty ? nil : list }
+        }
     }
 
     func show(_ hit: SearchHit) {
-        if hit.pane == .translated && viewMode == .original { viewMode = .dual }
-        if hit.pane == .original && viewMode == .translation { viewMode = .dual }
-        DispatchQueue.main.async { [weak self] in
-            guard let v = hit.pane == .original ? self?.originalView : self?.translatedView else { return }
-            v.setCurrentSelection(hit.selection, animate: true)
-            v.go(to: hit.selection)
+        currentHit = hit.id
+        prepareToDraw(hit.pageIndex)
+        show(hit.pane) { [self] view in
+            guard let s = selection(of: hit) else { return }
+            s.color = NSColor.systemOrange.withAlphaComponent(0.8)
+            jump {
+                view.setCurrentSelection(s, animate: true)
+                view.go(to: s)
+            }
+        }
+    }
+
+    /// The next result, or the one before; the first time the next one from the page being read.
+    func findNext(_ step: Int = 1) {
+        guard !searchResults.isEmpty else { return beginSearch() }
+        let n = searchResults.count
+        if let currentHit {
+            show(searchResults[(currentHit + step + n) % n])
+        } else if step > 0 {
+            show(searchResults.first { $0.pageIndex >= currentPageIndex } ?? searchResults[0])
+        } else {
+            show(searchResults.last { $0.pageIndex <= currentPageIndex } ?? searchResults[n - 1])
         }
     }
 
@@ -727,13 +925,6 @@ final class ReaderDocument: ObservableObject, AnnotatingPDFViewDelegate {
 
     // MARK: - Document type
 
-    private struct DocumentInfo: Codable {
-        var type: DocumentType
-        var detected: DocumentType?
-    }
-
-    private var documentInfoURL: URL { storageDir.appendingPathComponent("document.json") }
-
     /// The type used for translating: the reader's choice, else the guess.
     var effectiveType: DocumentType {
         documentType == .auto ? (detectedType ?? .paper) : documentType
@@ -750,16 +941,9 @@ final class ReaderDocument: ObservableObject, AnnotatingPDFViewDelegate {
         saveDocumentType()
     }
 
-    private func loadDocumentType() {
-        guard let data = try? Data(contentsOf: documentInfoURL),
-              let info = try? JSONDecoder().decode(DocumentInfo.self, from: data) else { return }
-        documentType = info.type
-        detectedType = info.detected
-    }
-
     private func saveDocumentType() {
         let info = DocumentInfo(type: documentType, detected: detectedType)
-        try? JSONEncoder().encode(info).write(to: documentInfoURL, options: .atomic)
+        try? JSONEncoder().encode(info).write(to: LoadedDocument.infoURL(in: storageDir), options: .atomic)
     }
 
     func translateCurrentPage() {
@@ -1014,6 +1198,8 @@ final class ReaderDocument: ObservableObject, AnnotatingPDFViewDelegate {
             endLive()
             forgetLinks()
             translated = saved
+            translatedBorders = LinkBorders()
+            prepareToDraw(currentPageIndex)
             rewire()
         }
     }
@@ -1124,6 +1310,7 @@ final class ReaderDocument: ObservableObject, AnnotatingPDFViewDelegate {
                     self.links = ParagraphLinks()
                     self.pending = Dictionary(grouping: run.paragraphs.filter { !pages.contains($0.page) }, by: \.page).mapValues { $0.map(\.box) }
                     self.translated = live.document
+                    self.translatedBorders = LinkBorders()
                     self.translatedLang = run.lang
                     self.rewire()
                 }
@@ -1185,12 +1372,11 @@ final class ReaderDocument: ObservableObject, AnnotatingPDFViewDelegate {
         }
         while translatedView?.isEditing == true { try await Task.sleep(nanoseconds: 300_000_000) }
         // reading the links of all pages takes a while in a long paper: not on the main thread
-        let loaded = await Task.detached { () -> LiveTranslation.Copy? in
+        let loaded = await Task.detached { () -> (LiveTranslation.Copy, LinkBorders.Hidden)? in
             guard let doc = PDFDocument(url: out) else { return nil }
-            for i in 0..<doc.pageCount { _ = doc.page(at: i)?.annotations.count }
-            return .init(document: doc)
+            return (.init(document: doc), LinkBorders.hide(in: doc, pages: 0..<doc.pageCount))
         }.value
-        guard let newDoc = loaded?.document else { throw EngineError(message: "生成的译文 PDF 无法打开") }
+        guard let (copy, borders) = loaded, case let newDoc = copy.document else { throw EngineError(message: "生成的译文 PDF 无法打开") }
         // keep the reader's notes on the translated side across re-translations
         if let old = translated, translatedLang == lang {
             var carried = 0
@@ -1207,11 +1393,13 @@ final class ReaderDocument: ObservableObject, AnnotatingPDFViewDelegate {
         endLive()
         forgetLinks()
         translated = newDoc
+        translatedBorders = LinkBorders(borders)
         translatedLang = lang
         isRendering = false
         Recents.shared.note(url) { $0.translated = lang }
         if dirtyTranslated { save(silently: true) }
         rewire()
+        if !searched.isEmpty { search(searched) }
     }
 
     /// The paragraphs moved: forget where they were.
@@ -1231,7 +1419,7 @@ final class ReaderDocument: ObservableObject, AnnotatingPDFViewDelegate {
         panel.nameFieldStringValue = "\(title)（\(Languages.name(lang))）.pdf"
         panel.allowedContentTypes = [.pdf]
         guard panel.runModal() == .OK, let dest = panel.url, allowsExport(to: dest) else { return }
-        if translated.write(to: dest) {
+        if translatedBorders.restored({ translated.write(to: dest) }) {
             NSWorkspace.shared.activateFileViewerSelecting([dest])
         } else {
             notice = "导出失败"

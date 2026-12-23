@@ -406,7 +406,8 @@ struct AnnotationSettingsView: View {
 
 struct ShortcutsView: View {
     private static let groups: [(String, [(String, String)])] = [
-        ("阅读", [("原文 / 双栏 / 译文", "⌘1 ⌘2 ⌘3"), ("搜索", "⌘F"), ("放大 / 缩小", "⌘+ ⌘-"), ("适合宽度", "⌘9")]),
+        ("阅读", [("原文 / 双栏 / 译文", "⌘1 ⌘2 ⌘3"), ("搜索", "⌘F"), ("上一个 / 下一个结果", "⇧⌘G ⌘G"), ("返回 / 前进", "⌘[ ⌘]"),
+                  ("跳转到页面", "⌥⌘G"), ("放大 / 缩小", "⌘+ ⌘-"), ("适合宽度", "⌘9")]),
         ("翻译", [("翻译全文", "⇧⌘T"), ("只翻译当前页", "⌥⌘T"), ("翻译所选文字", "⇧⌘E"), ("停止", "⌘.")]),
         ("批注工具", AnnotationTool.allCases.map { ($0.title, "⌃⌘\($0.key.character.uppercased())") } + [("回到选择", "Esc")]),
     ]

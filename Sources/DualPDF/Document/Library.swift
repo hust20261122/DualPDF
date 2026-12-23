@@ -8,6 +8,11 @@ struct ReadingRecord: Codable, Equatable {
     var pages = 0
     var translated: String?
     var opened = Date()
+    /// the exact place, which can start on the page before
+    var place: ReadingPlace?
+    /// nil = the page fills the width
+    var zoom: Double?
+    var mode: String?
 
     /// How far the reader got, 0…1.
     var progress: Double { pages > 1 ? Double(page) / Double(pages - 1) : 0 }
@@ -15,11 +20,12 @@ struct ReadingRecord: Codable, Equatable {
 
 /// The documents on the welcome page.
 @MainActor
-final class Recents: ObservableObject {
+@Observable
+final class Recents {
     static let shared = Recents()
-    @Published private(set) var urls: [URL] = []
-    @Published private(set) var records: [String: ReadingRecord] = [:]
-    private var pendingSave: Task<Void, Never>?
+    private(set) var urls: [URL] = []
+    private(set) var records: [String: ReadingRecord] = [:]
+    @ObservationIgnored private var pendingSave: Task<Void, Never>?
 
     private init() {
         let paths = UserDefaults.standard.stringArray(forKey: SettingsKey.recentFiles) ?? []

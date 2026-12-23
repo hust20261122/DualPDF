@@ -5,14 +5,15 @@ import SwiftUI
 /// pointer at the bottom edge, stays while it is used, and leaves when the
 /// page scrolls or the pointer rests.
 @MainActor
-final class DockPresence: ObservableObject {
-    @Published private(set) var visible = true
+@Observable
+final class DockPresence {
+    private(set) var visible = true
     /// the pointer is on the dock itself
-    var hovered = false { didSet { if hovered != oldValue { refresh() } } }
+    @ObservationIgnored var hovered = false { didSet { if hovered != oldValue { refresh() } } }
     /// a tool is in use, the page number is being typed, or hiding is off
-    var held = false { didSet { if held != oldValue { refresh() } } }
-    private var hide: Task<Void, Never>?
-    private var greeting = Date.distantPast
+    @ObservationIgnored var held = false { didSet { if held != oldValue { refresh() } } }
+    @ObservationIgnored private var hide: Task<Void, Never>?
+    @ObservationIgnored private var greeting = Date.distantPast
 
     /// Shown for a moment when a document opens, so the reader knows it is there.
     func greet() {
@@ -86,8 +87,8 @@ struct PointerZone: NSViewRepresentable {
 
 /// The dock with everything that decides when it shows.
 struct DockArea: View {
-    @ObservedObject var doc: ReaderDocument
-    @ObservedObject var dock: DockPresence
+    let doc: ReaderDocument
+    let dock: DockPresence
     @AppStorage(SettingsKey.autoHideDock) private var autoHide = true
     @ViewState private var editingPage = false
 
@@ -125,7 +126,7 @@ struct DockArea: View {
 
 /// The floating bar at the bottom of the reader: annotation tools, zoom, page.
 struct ReaderDock: View {
-    @ObservedObject var doc: ReaderDocument
+    @Bindable var doc: ReaderDocument
     @Binding var editingPage: Bool
     @Environment(\.readingTheme) private var theme
     @ViewState private var pageText = ""
@@ -207,6 +208,12 @@ struct ReaderDock: View {
         .onTapGesture {}
         .onAppear(perform: showPage)
         .onChange(of: doc.currentPageIndex) { if !pageFocused { showPage() } }
+        .onChange(of: doc.focusPage) {
+            guard doc.focusPage else { return }
+            doc.focusPage = false
+            editingPage = true      // the dock comes and stays
+            pageFocused = true
+        }
         .onChange(of: pageFocused) {
             editingPage = pageFocused
             if !pageFocused { showPage() }
@@ -276,7 +283,7 @@ struct DockButtonStyle: ButtonStyle {
 /// Short messages just above the dock: how to use the tool just picked,
 /// "saved", and what went wrong with a translation.
 struct DockMessage: View {
-    @ObservedObject var doc: ReaderDocument
+    let doc: ReaderDocument
     @ViewState private var showHint = false
 
     var body: some View {
