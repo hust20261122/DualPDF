@@ -219,6 +219,8 @@ CHANGELOG.md                  各版本的改动
 
   `render` 需要一个 `{段落id: 译文}` 的 JSON，加 `--pages 1,4-6` 只排这几页；`bilingual` 用来合并双语版，参数见脚本开头的说明。
 
-## 许可证提示
+## 许可证
 
-排版引擎依赖的 **PyMuPDF 采用 AGPL-3.0 许可**（或向 Artifex 购买商业许可），自用没有问题；如果要分发这个应用，请遵守 AGPL 或改用商业许可。fontTools 和 llama.cpp 采用 MIT 许可，Hy-MT3 模型采用 Apache-2.0 许可。
+DualPDF 采用 [AGPL-3.0](LICENSE) 许可：可以自由使用、修改和分发；分发修改版，或用它提供网络服务时，需要以同样的许可公开源码。
+
+用到的其他项目：PyMuPDF（AGPL-3.0，或向 Artifex 购买商业许可）、fontTools 和 llama.cpp（MIT）、Hy-MT3 模型（Apache-2.0）。
